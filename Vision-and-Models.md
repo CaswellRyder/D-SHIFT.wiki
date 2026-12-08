@@ -56,14 +56,14 @@ Each crop is resized to **64x64 RGB** (Pillow bilinear stretch) and classified. 
 detection is kept at softmax score **0.8** or higher, then duplicate and nested-rim
 suppression removes repeats.
 
-| Model | Classes | Format | Size | Parameters |
-| --- | --- | --- | --- | --- |
-| Balloon student | background, green_balloon, purple_balloon | INT8 (integer-only verified) | 10,640 bytes | 6,131 |
-| Goal student | background, orange_circle, orange_square, orange_triangle, yellow_circle, yellow_square, yellow_triangle | float32 | 68,064 bytes | 16,183 |
-| Goal student | same | INT8 | 22,512 bytes | 16,183 |
+| Model | Release | Classes | Format | Size | Parameters |
+| --- | --- | --- | --- | ---: | ---: |
+| Balloon student (flight default) | `v1.1.0` | background, green_balloon, purple_balloon | float32 (also INT8 `21,888 B`) | 66,000 bytes | 15,667 |
+| Goal student (flight default) | `v1.1.0` / `v1.0.0` | background + 6 orange/yellow hoop shapes | float32 (also INT8 `22,512 B`) | 68,064 bytes | 16,183 |
+| Balloon student (initial baseline) | `v1.0.0` | background, green_balloon, purple_balloon | INT8 (integer-only verified) | 10,640 bytes | 6,131 |
 
-The default pairing (also used by `make webcam`) is the INT8 balloon model with the
-float goal model.
+The December Pi Zero 2 W flight pair (also used by `make webcam`) is the `v1.1.0`
+Context-16K float32 pair (`66,000 B` balloon + `68,064 B` goal).
 
 Both students were trained by **knowledge distillation**. A teacher built on the
 pretrained MobileNetV4 Conv-Small backbone was fine-tuned at 96x96 on reviewed arena
@@ -87,21 +87,40 @@ When a late search result arrives, `merge()` matches each detection against the 
 the track had **at the frame's capture time** (`Track.box_at`), not where it is now.
 This is what lets a 0.5 s-old result update a target that has since moved.
 
-### 4. SearchWorker subprocess
+### 4. SearchWorker subprocess and sparse-frame / multi-resolution design
 
-`SearchWorker` runs the proposal and classifier step in a separate process so the
-tracker never waits:
+Running full-frame detection on every frame does not fit on a Pi Zero. D-SHIFT varies
+both **spatial resolution** (across a 35,000x pixel range) and **temporal sampling
+density** so every stage processes only the pixels it needs:
 
-- The frame is passed through shared memory (`240 x 320 x 3` bytes).
+| Stage | Resolution / pixels | Rate | Role |
+| --- | --- | --- | --- |
+| OV5647 sensor readout | `1296x972` 2x2 binned (`1.26M px`, vs `5.04M` full) | 20 FPS | Full 120 deg FOV without starving CPU (`40 FPS` nearly doubled search cost) |
+| Search stream | `320x240` RGB (`76.8K px`) | Sparse async | ISP downscale; active mission phase only (balloon or goal) |
+| Paired-res detail crops (`detail_vision.py`) | `320x240` scan -> `640x480` source crop (`307K px`) | Opt-in research | Preserves high-detail crop pixels without 4x search cost |
+| Stride-2 sparse search (`recovery` / `pixel2`) | `160x120` effective (`19.2K px`, `rgb[::2, ::2]`) | Oct 12 stepping stone | Cut live search from `173 ms` to `27.4 ms` (`3.30 -> 5.01 -> 6.65 FPS`) |
+| CNN crop classifier | `64x64` RGB (`4.1K px`, max 4 ranked crops) | Sparse async | Frozen TFLite CNN (`23.6 ms` ARMv6 -> `1.62 ms` ARM64 1-thread) |
+| Adaptive local ROI tracker (`ColorTracker`) | `~48x48` window (`~2.3K px`, `2.5x` target, expands on misses) | Every frame (20 Hz) | `~1.5 ms/frame` predicted-position HSV tracking with `<=1.6x` clutter cap |
+| Temporal signature (`TemporalVision`) | `12x12` RGB L1 patch (`144 px`, `cv2.NORM_L1`) | Earlier scheduler | Change detection + half-res template tracking; cut neural calls 80.9% |
+
+`SearchWorker` runs the sparse full-frame proposal and classifier step in a separate
+process so the per-frame ROI tracker never waits:
+
+- The latest frame is copied into a zero-copy `SharedMemory` buffer (`240 x 320 x 3`
+  bytes); intermediate frames while the worker is busy are dropped (no backlog queue).
 - The child runs at reduced priority (`nice 19` by default; the Zero 2 W service uses
   `--search-niceness 10`). The kernel preempts it whenever the tracker has a frame.
 - `submit()` refuses while the child is busy and `poll()` never blocks.
-- The child loads and warms up both interpreters before reporting ready. A cold start
-  at low priority took several seconds on the original Zero W, so flight waits for
-  `ready`.
-- On Linux the child is started from a `forkserver`, never a plain `fork`, because the
-  parent already has OpenCV, libcamera and HTTP threads running. If the child dies,
-  `poll()` restarts it in the background.
+- Late search results fuse into each track's 40-frame ring buffer via
+  `Track.box_at(frame_time)` (IoU `>= 0.3`, size ratio `<= 1.5x`), so a result that
+  arrives 68-770 ms after capture updates the right moving object without overwriting
+  newer state. `FAN_ON` and `ENTER` enforce `age_ms < 800 ms` and size continuity.
+- The child loads and warms up both interpreters before reporting ready (cold start on
+  single-core Zero W dropped from ~5 s to 0.9 s). On Linux it launches from a
+  `forkserver`, never a plain `fork`, because the parent already runs OpenCV, libcamera
+  and HTTP threads. If the child dies, `poll()` restarts it in the background.
+
+![Sparse-frame and multi-resolution vision pipeline](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/sparse-multires-pipeline.png)
 
 The flight service pins threads to keep the Zero 2 W predictable:
 `DTR_CV_THREADS=1`, `DTR_TFLITE_THREADS=1`, `OMP_NUM_THREADS=1`,
@@ -130,7 +149,23 @@ progression and use `scripts/pi_zero2_resource_probe.py` to re-measure on your b
 
 ![Onboard inference and search latency progression from Oct to Dec 2026](https://raw.githubusercontent.com/CaswellRyder/d-shift/main/docs/images/semester-inference-latency.png)
 
-## Frozen model release: `models/v1.0.0/`
+## Model releases: `models/v1.1.0/` and `models/v1.0.0/`
+
+All 30 committed files under `models/v1.0.0/` remain byte-for-byte identical to the
+original `v1.0.0` Git tag (`git diff v1.0.0 HEAD -- models/v1.0.0/` is empty).
+`models/v1.1.0/` ships the exact model pair deployed on the Raspberry Pi Zero 2 W in
+December 2026: the October 12 Context-16K FP32/INT8 green/purple balloon classifier
+(`3339fd68...`, trained with EngDes2 red/blue drone crops as background hard negatives,
+**99.59%** crop validation accuracy across 1,478 crops) alongside the byte-identical
+`v1.0.0` Context-16K goal classifier (`147671bb...`, **98.31%** crop validation
+accuracy across 1,773 crops).
+
+Full releases including the 96x96 MobileNetV4-Conv-Small Keras teacher checkpoints,
+cross-compiled ARMv6 and ARM64 TensorFlow Lite `v2.20.0` C libraries, and the cleaned
+CC BY 4.0 grouped dataset are published on Hugging Face Hub:
+
+- **Models & runtimes:** [CaswellRyder/d-shift-models](https://huggingface.co/CaswellRyder/d-shift-models)
+- **Cleaned grouped dataset:** [CaswellRyder/d-shift-dtr-vision](https://huggingface.co/datasets/CaswellRyder/d-shift-dtr-vision)
 
 | File | Purpose |
 | --- | --- |
@@ -146,10 +181,11 @@ or hash does not match unless it is explicitly told to allow unvalidated models.
 
 Validation results from `report.json`:
 
-| Model | Validation samples | Accuracy (float) | Accuracy (INT8) |
-| --- | --- | --- | --- |
-| Balloon | 1,178 crops | 99.41% | 99.41% |
-| Goal | 1,773 crops | 98.31% | 98.31% |
+| Model | Release | Validation samples | Accuracy (float) | Accuracy (INT8) |
+| --- | --- | ---: | ---: | ---: |
+| Balloon (Context-16K, red/blue drone negatives) | `v1.1.0` | 1,478 crops | 99.59% | 99.59% |
+| Goal (Context-16K) | `v1.1.0` / `v1.0.0` | 1,773 crops | 98.31% | 98.31% |
+| Balloon (Tiny-6K initial baseline) | `v1.0.0` | 1,178 crops | 99.41% | 99.41% |
 
 These are crop-level numbers on a validation split we also used during development.
 They are not full-frame detection rates and not a held-out field test. Both reports
